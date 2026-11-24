@@ -91,7 +91,12 @@ async function onScan (
 
   if (this.logonoff()) {
     log.verbose('PuppetWeChatEvent', 'onScan() there has user when got a scan event. emit logout and set it to null')
-    await this.logout()
+    const failure = this.lastSyncCheckFailure
+    const reason  = failure
+      ? `page showed a QR code; last synccheck retcode ${failure.retcode} at ${new Date(failure.time).toISOString()}`
+      : 'page showed a QR code'
+    log.warn('PuppetWeChatEvent', 'onScan() logged out: %s', reason)
+    await this.logout(reason)
   }
 
   // feed watchDog a `scan` type of food

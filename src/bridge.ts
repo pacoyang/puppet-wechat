@@ -1103,6 +1103,43 @@ export class Bridge extends EventEmitter {
     await this.page.reload()
   }
 
+  /**
+   * The page itself, for tools that need to look at it (screenshots,
+   * remote control). Undefined before start() and after stop().
+   */
+  public currentPage (): undefined | Page {
+    return this.page
+  }
+
+  /**
+   * State of the web app as the page sees it. Unlike evaluate(), errors are
+   * thrown: a closed page or a crashed browser must not look like a page that
+   * is merely still loading.
+   */
+  public async health (): Promise<null | BrowserHealth> {
+    if (!this.page) {
+      throw new Error('no page')
+    }
+    if (this.page.isClosed()) {
+      throw new Error('page closed')
+    }
+    return this.page.evaluate(() => {
+      if (typeof WechatyBro === 'undefined' || typeof WechatyBro.health !== 'function') {
+        return null
+      }
+      return WechatyBro.health()
+    })
+  }
+
+  public async roomTopicList (): Promise<Array<{ id: string, topic: string, memberCount: number }>> {
+    try {
+      return await this.proxyWechaty('roomTopicList')
+    } catch (e) {
+      log.error('PuppetWeChatBridge', 'roomTopicList() exception: %s', e.message)
+      throw e
+    }
+  }
+
   public async evaluate (fn: () => any, ...args: any[]): Promise<any> {
     log.silly('PuppetWeChatBridge', 'evaluate()')
 
@@ -1119,6 +1156,15 @@ export class Bridge extends EventEmitter {
     }
   }
 
+}
+
+export interface BrowserHealth {
+  loginState : boolean,
+  loginCode  : null | number | string,
+  now        : number,
+  roomCount  : null | number,
+  syncCheck  : null | { retcode: string, selector: string, time: number },
+  userName   : null | string,
 }
 
 export type Cookie = Protocol.Network.Cookie

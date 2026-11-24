@@ -63,6 +63,7 @@
     glueToAngular()
     hookEvents()
     hookRecalledMsgProcess()
+    hookSyncCheck()
 
     log('init() scanCode: ' + WechatyBro.vars.scanCode)
     setTimeout(() => checkScan(), 1000)
@@ -266,6 +267,62 @@
     }
 
     setTimeout(() => checkScan(), 1000)
+  }
+
+  /**
+   * The web app long-polls `synccheck` with JSONP: each response is a script
+   * that runs `window.synccheck={retcode:"0",selector:"2"}`. A setter on that
+   * global sees every response, so Node can tell when the sync loop stops and
+   * why the server ended the session (retcode 1100/1101/1102 = logged out).
+   */
+  function hookSyncCheck () {
+    if (WechatyBro.vars.syncCheckHooked) {
+      return
+    }
+    let value = window.synccheck
+    try {
+      Object.defineProperty(window, 'synccheck', {
+        configurable: true,
+        get () { return value },
+        set (v) {
+          value = v
+          const retcode  = v && v.retcode !== undefined ? String(v.retcode) : ''
+          const selector = v && v.selector !== undefined ? String(v.selector) : ''
+          WechatyBro.vars.syncCheck = { retcode, selector, time: Date.now() }
+          if (retcode && retcode !== '0') {
+            WechatyBro.emit('synccheck', { retcode, selector })
+          }
+        },
+      })
+      WechatyBro.vars.syncCheckHooked = true
+    } catch (e) {
+      log('hookSyncCheck() failed: ' + e)
+    }
+  }
+
+  function health () {
+    const loginScope = WechatyBro.glue.loginScope
+    let roomCount = null
+    try {
+      roomCount = WechatyBro.glue.contactFactory.getAllChatroomContact().length
+    } catch (e) {}
+    return {
+      loginState : loginState(),
+      loginCode  : loginScope ? loginScope.code : null,
+      now        : Date.now(),
+      roomCount,
+      syncCheck  : WechatyBro.vars.syncCheck,
+      userName   : getUserName(),
+    }
+  }
+
+  function roomTopicList () {
+    return WechatyBro.glue.contactFactory.getAllChatroomContact()
+      .map(r => ({
+        id          : r.UserName,
+        memberCount : (r.MemberList || []).length,
+        topic       : r.NickName || '',
+      }))
   }
 
   function ding (data) {
@@ -811,6 +868,9 @@
 
       scanCode        : null,
       heartBeatTimmer : null,
+
+      syncCheck       : null,
+      syncCheckHooked : false,
     },
 
     // funcs
@@ -846,6 +906,9 @@
     roomList,
     roomDelMember,
     roomModTopic,
+    roomTopicList,
+
+    health,
 
     // for Friend Request
     verifyUserRequest,

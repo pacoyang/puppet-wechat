@@ -89,6 +89,7 @@ import {
 
 import {
   Bridge,
+  BrowserHealth,
   Cookie,
 }                           from './bridge'
 import {
@@ -109,6 +110,25 @@ import {
 
 export type ScanFoodType   = 'scan' | 'login' | 'logout'
 
+export interface PuppetWeChatHealth {
+  logonoff      : boolean,
+  pageAlive     : boolean,
+  page          : null | BrowserHealth,
+  error?        : string,
+  cookieNames   : string[],
+  hasDataTicket : boolean,
+  lastSyncCheckFailure? : { retcode: string, selector: string, time: number },
+}
+
+const HEALTH_CHECK_INTERVAL = 60 * 1000
+// synccheck is a long poll answered within ~25s, so minutes of silence
+// mean the web app stopped syncing.
+const SYNC_STALL_TIMEOUT    = 5 * 60 * 1000
+const HEALTH_ALERT_INTERVAL = 60 * 60 * 1000
+// synccheck retcodes that mean the server ended the web session:
+// 1100 logged out on the phone, 1101 logged in elsewhere, 1102 session invalid.
+const LOGGED_OUT_RETCODES   = ['1100', '1101', '1102']
+
 export class PuppetWeChat extends Puppet {
 
   public static readonly VERSION = VERSION
@@ -118,7 +138,14 @@ export class PuppetWeChat extends Puppet {
   public scanPayload? : EventScanPayload
   public scanWatchdog : Watchdog<ScanFoodType>
 
+  public lastSyncCheckFailure? : { retcode: string, selector: string, time: number }
+
   private fileId: number
+
+  private healthTimer?       : ReturnType<typeof setInterval>
+  private healthAlertTimes   : { [key: string]: number } = {}
+  private heartbeatListener? : (data: any) => void
+  private heartbeatQueue?    : ThrottleQueue
 
   constructor (
     public options: PuppetOptions = {},
@@ -183,12 +210,21 @@ export class PuppetWeChat extends Puppet {
       /**
        * Save cookie for every 5 minutes
        */
-      const throttleQueue = new ThrottleQueue(5 * 60 * 1000)
-      this.on('heartbeat', data => throttleQueue.next(data))
+      if (this.heartbeatListener) {
+        this.removeListener('heartbeat', this.heartbeatListener)
+      }
+      const throttleQueue = this.heartbeatQueue = new ThrottleQueue(5 * 60 * 1000)
+      this.heartbeatListener = data => throttleQueue.next(data)
+      this.on('heartbeat', this.heartbeatListener)
       throttleQueue.subscribe(async (data: any) => {
         log.verbose('PuppetWeChat', 'start() throttleQueue.subscribe() new item: %s', data)
-        await this.saveCookie()
+        await this.saveCookie().catch(e => {
+          log.error('PuppetWeChat', 'start() saveCookie() rejection: %s', e && e.message)
+        })
       })
+
+      this.initScanWatchdogReset()
+      this.startHealthCheck()
 
       log.verbose('PuppetWeChat', 'start() done')
 
@@ -224,8 +260,24 @@ export class PuppetWeChat extends Puppet {
     // this.watchdog.sleep()
     this.scanWatchdog.sleep()
     // this.watchdog.removeAllListeners()
-    this.scanWatchdog.removeAllListeners()
+    // start() adds the reset listener again
+    this.scanWatchdog.removeAllListeners('reset')
     this.removeAllListeners('watchdog')
+
+    this.stopHealthCheck()
+    if (this.heartbeatListener) {
+      this.removeListener('heartbeat', this.heartbeatListener)
+      this.heartbeatListener = undefined
+    }
+    if (this.heartbeatQueue) {
+      this.heartbeatQueue.unsubscribe()
+      this.heartbeatQueue = undefined
+    }
+
+    // keep the session's latest cookies for the next start
+    await this.saveCookie().catch(e => {
+      log.warn('PuppetWeChat', 'stop() saveCookie() rejection: %s', e && e.message)
+    })
 
     try {
       await this.bridge.stop()
@@ -276,6 +328,15 @@ export class PuppetWeChat extends Puppet {
       data: user,
       type: 'logout',
     }))
+  }
+
+  /**
+   * stop() removes the dog's reset listener, so add it on every start(),
+   * or the QR code page would stop refreshing after the first restart.
+   */
+  private initScanWatchdogReset (): void {
+    const dog = this.scanWatchdog
+    dog.removeAllListeners('reset')
 
     dog.on('reset', async (food, timePast) => {
       log.warn('PuppetWeChat', 'initScanWatchdog() on(reset) lastFood: %s, timePast: %s',
@@ -298,6 +359,153 @@ export class PuppetWeChat extends Puppet {
     })
   }
 
+  private startHealthCheck (): void {
+    this.stopHealthCheck()
+    this.healthTimer = setInterval(() => {
+      this.checkHealth().catch(e => {
+        log.error('PuppetWeChat', 'checkHealth() rejection: %s', e && e.message)
+      })
+    }, HEALTH_CHECK_INTERVAL)
+  }
+
+  private stopHealthCheck (): void {
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer)
+      this.healthTimer = undefined
+    }
+  }
+
+  /**
+   * What the page and its cookies say about the session, for monitoring and
+   * for people looking into a problem. Cookie values are never included.
+   */
+  public async healthReport (): Promise<PuppetWeChatHealth> {
+    const report: PuppetWeChatHealth = {
+      cookieNames          : [],
+      hasDataTicket        : false,
+      lastSyncCheckFailure : this.lastSyncCheckFailure,
+      logonoff             : this.logonoff(),
+      page                 : null,
+      pageAlive            : false,
+    }
+    try {
+      report.page      = await this.bridge.health()
+      report.pageAlive = true
+    } catch (e) {
+      report.error = (e && e.message) || String(e)
+      return report
+    }
+    try {
+      const cookieList     = await this.bridge.cookies()
+      report.cookieNames   = cookieList.map(c => c.name)
+      report.hasDataTicket = cookieList.some(c => c.name === 'webwx_data_ticket' && !!c.value)
+    } catch (e) {
+      report.error = (e && e.message) || String(e)
+    }
+    return report
+  }
+
+  /**
+   * The page never reports a logout by itself: a session the server ended
+   * used to look logged in until something reloaded the page. Check what the
+   * page sees once a minute and act on it.
+   */
+  private async checkHealth (): Promise<void> {
+    if (this.state.off() || !this.logonoff()) {
+      return
+    }
+    const report = await this.healthReport()
+
+    if (!report.pageAlive) {
+      this.healthAlert('page', `page gone: ${report.error}`)
+      return
+    }
+    this.healthClear('page')
+
+    const page = report.page
+    if (!page) {
+      // WechatyBro is not injected yet: the page is loading
+      return
+    }
+
+    const sync = page.syncCheck
+    if (sync && LOGGED_OUT_RETCODES.includes(sync.retcode)) {
+      const reason = `synccheck retcode ${sync.retcode}`
+      log.warn('PuppetWeChat', 'checkHealth() the server ended the web session: %s', reason)
+      this.logoutLocally(reason)
+      // the page is logged out anyway, and a reload shows the QR code
+      await this.bridge.reload().catch(e => {
+        log.error('PuppetWeChat', 'checkHealth() reload rejection: %s', e && e.message)
+      })
+      return
+    }
+
+    if (sync && page.now - sync.time > SYNC_STALL_TIMEOUT) {
+      const minutes = Math.round((page.now - sync.time) / 60000)
+      this.healthAlert('sync', `synccheck stalled: no answer for ${minutes} minutes`)
+    } else {
+      this.healthClear('sync')
+    }
+
+    if (!report.hasDataTicket) {
+      this.healthAlert('ticket', 'webwx_data_ticket missing: files cannot be sent until the next login')
+    } else {
+      this.healthClear('ticket')
+    }
+  }
+
+  /**
+   * Log every time, emit an error at most once an hour per kind, so the
+   * application can notify someone without flooding them.
+   */
+  private healthAlert (kind: string, message: string): void {
+    log.warn('PuppetWeChat', 'health: %s', message)
+    const last = this.healthAlertTimes[kind]
+    if (last && Date.now() - last < HEALTH_ALERT_INTERVAL) {
+      return
+    }
+    this.healthAlertTimes[kind] = Date.now()
+    this.emit('error', { data: `health: ${message}` })
+  }
+
+  private healthClear (kind: string): void {
+    if (this.healthAlertTimes[kind]) {
+      log.info('PuppetWeChat', 'health: %s recovered', kind)
+      delete this.healthAlertTimes[kind]
+    }
+  }
+
+  private onSyncCheck (data: { retcode: string, selector: string }): void {
+    log.warn('PuppetWeChat', 'onSyncCheck() retcode %s selector %s', data.retcode, data.selector)
+    this.lastSyncCheckFailure = { ...data, time: Date.now() }
+    if (LOGGED_OUT_RETCODES.includes(data.retcode)) {
+      // act now rather than at the next minute's check
+      setTimeout(() => {
+        this.checkHealth().catch(e => {
+          log.error('PuppetWeChat', 'onSyncCheck() checkHealth() rejection: %s', e && e.message)
+        })
+      }, 3000)
+    }
+  }
+
+  /**
+   * Mark the bot logged out without telling the page to log out: used when
+   * the server has already ended the session.
+   */
+  private logoutLocally (reason: string): void {
+    const user = this.id
+    if (!user) {
+      return
+    }
+    this.id = undefined
+    this.emit('logout', { contactId: user, data: reason })
+  }
+
+  public async roomTopicList (): Promise<Array<{ id: string, topic: string, memberCount: number }>> {
+    const list = await this.bridge.roomTopicList()
+    return list.map(r => ({ ...r, topic: plainText(r.topic || '') }))
+  }
+
   private async initBridge (): Promise<Bridge> {
     log.verbose('PuppetWeChat', 'initBridge()')
 
@@ -317,6 +525,7 @@ export class PuppetWeChat extends Puppet {
     this.bridge.on('logout',    Event.onLogout.bind(this))
     this.bridge.on('message',   Event.onMessage.bind(this))
     this.bridge.on('scan',      Event.onScan.bind(this))
+    this.bridge.on('synccheck', this.onSyncCheck.bind(this))
     this.bridge.on('unload',    Event.onUnload.bind(this))
 
     try {
@@ -563,8 +772,8 @@ export class PuppetWeChat extends Puppet {
   /**
    * logout from browser, then server will emit `logout` event
    */
-  public async logout (): Promise<void> {
-    log.verbose('PuppetWeChat', 'logout()')
+  public async logout (reason = 'logout()'): Promise<void> {
+    log.verbose('PuppetWeChat', 'logout(%s)', reason)
 
     const user = this.selfId()
     if (!user) {
@@ -579,7 +788,7 @@ export class PuppetWeChat extends Puppet {
       throw e
     } finally {
       this.id = undefined
-      this.emit('logout', { contactId: user, data: 'logout()' })
+      this.emit('logout', { contactId: user, data: reason })
     }
   }
 
@@ -1370,6 +1579,11 @@ export class PuppetWeChat extends Puppet {
     const cookie          = await this.bridge.cookies()
     const first           = cookie.find(c => c.name === 'webwx_data_ticket')
     const webwxDataTicket = first && first.value
+    if (!webwxDataTicket) {
+      // without it the upload form can't even be built
+      this.healthAlert('ticket', 'webwx_data_ticket missing: files cannot be sent until the next login')
+      throw new Error('webwx_data_ticket missing: log in again to send files')
+    }
     const size            = buffer.length
     const fromUserName    = this.selfId()
     const id              = 'WU_FILE_' + this.fileId
