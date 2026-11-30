@@ -88,6 +88,7 @@ import {
 }                           from './pure-function-helpers/mod'
 
 import {
+  ApiAnswer,
   Bridge,
   BrowserHealth,
   Cookie,
@@ -125,9 +126,17 @@ const HEALTH_CHECK_INTERVAL = 60 * 1000
 // mean the web app stopped syncing.
 const SYNC_STALL_TIMEOUT    = 5 * 60 * 1000
 const HEALTH_ALERT_INTERVAL = 60 * 60 * 1000
-// synccheck retcodes that mean the server ended the web session:
-// 1100 logged out on the phone, 1101 logged in elsewhere, 1102 session invalid.
+// synccheck retcodes (and BaseResponse.Ret values) that mean the server ended
+// the web session: 1100 logged out on the phone, 1101 logged in elsewhere,
+// 1102 session invalid.
 const LOGGED_OUT_RETCODES   = ['1100', '1101', '1102']
+// Each message we send makes the server push a change that the page fetches
+// with webwxsync within a second. A send with no webwxsync for this long
+// means the session stopped receiving although synccheck keeps answering.
+const SEND_SYNC_TIMEOUT     = 10 * 60 * 1000
+// A single failed webwxsync or send is retried by the web app; alert only
+// when they keep failing.
+const API_FAILURES_ALERT    = 3
 
 export class PuppetWeChat extends Puppet {
 
@@ -430,14 +439,14 @@ export class PuppetWeChat extends Puppet {
 
     const sync = page.syncCheck
     if (sync && LOGGED_OUT_RETCODES.includes(sync.retcode)) {
-      const reason = `synccheck retcode ${sync.retcode}`
-      log.warn('PuppetWeChat', 'checkHealth() the server ended the web session: %s', reason)
-      this.logoutLocally(reason)
-      // the page is logged out anyway, and a reload shows the QR code
-      await this.bridge.reload().catch(e => {
-        log.error('PuppetWeChat', 'checkHealth() reload rejection: %s', e && e.message)
-      })
+      await this.sessionEnded(`synccheck retcode ${sync.retcode}`)
       return
+    }
+    for (const answer of [page.lastSync, page.lastSend]) {
+      if (answer && LOGGED_OUT_RETCODES.includes(answer.ret)) {
+        await this.sessionEnded(`${answer.api} Ret ${answer.ret}`)
+        return
+      }
     }
 
     if (sync && page.now - sync.time > SYNC_STALL_TIMEOUT) {
@@ -445,6 +454,25 @@ export class PuppetWeChat extends Puppet {
       this.healthAlert('sync', `synccheck stalled: no answer for ${minutes} minutes`)
     } else {
       this.healthClear('sync')
+    }
+
+    for (const [kind, answer] of [['webwxsync', page.lastSync], ['send', page.lastSend]] as const) {
+      if (answer && answer.failures >= API_FAILURES_ALERT) {
+        this.healthAlert(kind, `${answer.api} keeps failing: Ret ${answer.ret}, ${answer.failures} times in a row`)
+      } else {
+        this.healthClear(kind)
+      }
+    }
+
+    const sent = page.sentWithoutSync
+    if (sent && page.now - sent > SEND_SYNC_TIMEOUT) {
+      const minutes = Math.round((page.now - sent) / 60000)
+      const received = page.lastReceived
+        ? `, last message received ${Math.round((page.now - page.lastReceived) / 60000)} minutes ago`
+        : ''
+      this.healthAlert('receive', `not receiving messages: nothing came from the server in the ${minutes} minutes since a message was sent${received}`)
+    } else {
+      this.healthClear('receive')
     }
 
     if (!report.hasDataTicket) {
@@ -472,6 +500,34 @@ export class PuppetWeChat extends Puppet {
     if (this.healthAlertTimes[kind]) {
       log.info('PuppetWeChat', 'health: %s recovered', kind)
       delete this.healthAlertTimes[kind]
+    }
+  }
+
+  /**
+   * The server ended the session: mark the bot logged out with the reason
+   * and reload, which shows the QR code (the page is logged out anyway).
+   */
+  private async sessionEnded (reason: string): Promise<void> {
+    if (!this.id) {
+      return
+    }
+    log.warn('PuppetWeChat', 'sessionEnded() the server ended the web session: %s', reason)
+    this.logoutLocally(reason)
+    await this.bridge.reload().catch(e => {
+      log.error('PuppetWeChat', 'sessionEnded() reload rejection: %s', e && e.message)
+    })
+  }
+
+  /**
+   * A failed webwxsync or send answer (wechaty-bro.js hookApi): act at once
+   * when it says the session ended, the minute's check handles the rest.
+   */
+  private onApiRet (data: ApiAnswer): void {
+    log.warn('PuppetWeChat', 'onApiRet() %s Ret %s (%s in a row)', data.api, data.ret, data.failures)
+    if (LOGGED_OUT_RETCODES.includes(data.ret)) {
+      this.sessionEnded(`${data.api} Ret ${data.ret}`).catch(e => {
+        log.error('PuppetWeChat', 'onApiRet() sessionEnded() rejection: %s', e && e.message)
+      })
     }
   }
 
@@ -526,6 +582,7 @@ export class PuppetWeChat extends Puppet {
     this.bridge.on('message',   Event.onMessage.bind(this))
     this.bridge.on('scan',      Event.onScan.bind(this))
     this.bridge.on('synccheck', this.onSyncCheck.bind(this))
+    this.bridge.on('apiret',    this.onApiRet.bind(this))
     this.bridge.on('unload',    Event.onUnload.bind(this))
 
     try {
@@ -742,8 +799,8 @@ export class PuppetWeChat extends Puppet {
 
     try {
       const ret = await this.bridge.forward(baseData, patchData)
-      if (!ret) {
-        throw new Error('forward failed')
+      if (ret !== true) {
+        throw new Error('forward failed: ' + (ret || 'page error'))
       }
     } catch (e) {
       log.error('PuppetWeChat', 'forward() exception: %s', e.message)
@@ -1817,15 +1874,15 @@ export class PuppetWeChat extends Puppet {
       mediaData.MediaId,
       mediaData.MsgType,
     )
-    let ret = false
+    let ret: true | string | false = false
     try {
       ret = await this.bridge.sendMedia(mediaData)
     } catch (e) {
       log.error('PuppetWeChat', 'sendMedia() exception: %s', e.message)
       throw e
     }
-    if (!ret) {
-      throw new Error('sendMedia fail')
+    if (ret !== true) {
+      throw new Error('sendMedia failed: ' + (ret || 'page error'))
     }
   }
 

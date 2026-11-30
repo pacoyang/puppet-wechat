@@ -64,6 +64,7 @@
     hookEvents()
     hookRecalledMsgProcess()
     hookSyncCheck()
+    hookApi()
 
     log('init() scanCode: ' + WechatyBro.vars.scanCode)
     setTimeout(() => checkScan(), 1000)
@@ -300,6 +301,116 @@
     }
   }
 
+  /**
+   * webwxsync (new messages) and the webwxsend* calls answer JSON with
+   * BaseResponse.Ret. The web app carries on after a failing sync and only
+   * marks a failed send in its own chat window, so record every answer here
+   * and tell Node when one fails.
+   *
+   * After each message we send, the server's synccheck answers with a
+   * change at once and the app calls webwxsync (measured: within a second).
+   * A message sent with no webwxsync after it means this session no longer
+   * receives anything from the server, even when synccheck keeps answering.
+   */
+  const API_REGEX = /\/(webwxsync|webwxsendmsg|webwxsendappmsg|webwxsendmsgimg|webwxsendvideomsg|webwxsendemoticon)(\?|$)/
+
+  function hookApi () {
+    if (WechatyBro.vars.apiHooked) {
+      return
+    }
+    const open = XMLHttpRequest.prototype.open
+    XMLHttpRequest.prototype.open = function (method, url) {
+      const match = API_REGEX.exec(String(url))
+      if (match) {
+        const xhr = this
+        xhr.addEventListener('loadend', function () {
+          try {
+            onApiAnswer(match[1], xhr)
+          } catch (e) {
+            log('onApiAnswer() exception: ' + e)
+          }
+        })
+      }
+      return open.apply(this, arguments)
+    }
+    WechatyBro.vars.apiHooked = true
+  }
+
+  function onApiAnswer (api, xhr) {
+    let body = null
+    let ret
+    if (xhr.status !== 200) {
+      ret = 'http ' + xhr.status
+    } else {
+      try {
+        body = JSON.parse(xhr.responseText)
+        ret = String(body.BaseResponse.Ret)
+      } catch (e) {
+        ret = 'unreadable answer'
+      }
+    }
+
+    const vars = WechatyBro.vars
+    const kind = api === 'webwxsync' ? 'sync' : 'send'
+    const prev = vars['last' + (kind === 'sync' ? 'Sync' : 'Send')]
+    const failures = ret === '0' ? 0 : ((prev && prev.failures) || 0) + 1
+    const record = { api, failures, ret, time: Date.now() }
+    if (kind === 'sync') {
+      vars.lastSync = record
+    } else {
+      vars.lastSend = record
+    }
+
+    if (ret !== '0') {
+      WechatyBro.emit('apiret', record)
+      return
+    }
+
+    if (kind === 'send') {
+      // keep the first send since the last sync
+      if (!vars.sentWithoutSync) {
+        vars.sentWithoutSync = Date.now()
+      }
+      return
+    }
+
+    vars.sentWithoutSync = null
+    const accountFactory = WechatyBro.glue.accountFactory
+    const self = accountFactory && accountFactory.getUserName()
+    ;(body.AddMsgList || []).forEach(function (msg) {
+      if (msg.FromUserName !== self) {
+        vars.lastReceived = Date.now()
+      }
+    })
+  }
+
+  /**
+   * chatFactory.sendMessage() posts in the background and later sets the
+   * message's MMStatus to success or failure. Wait for that, so a message
+   * WeChat refused is reported as failed instead of sent.
+   */
+  const SEND_CONFIRM_TIMEOUT = 60 * 1000
+
+  function sentResult (m) {
+    const confFactory = WechatyBro.glue.confFactory
+    const started = Date.now()
+    return new Promise(function (resolve) {
+      (function check () {
+        if (m.MMStatus === confFactory.MSG_SEND_STATUS_SUCC) {
+          return resolve(true)
+        }
+        if (m.MMStatus === confFactory.MSG_SEND_STATUS_FAIL) {
+          const last = WechatyBro.vars.lastSend
+          return resolve('WeChat refused the message' + (last && last.ret !== '0' ? ' (' + last.api + ' Ret ' + last.ret + ')' : ''))
+        }
+        if (Date.now() - started > SEND_CONFIRM_TIMEOUT) {
+          return resolve('no answer from WeChat in ' + (SEND_CONFIRM_TIMEOUT / 1000) + 's')
+        }
+        setTimeout(check, 200)
+      })()
+    })
+  }
+
   function health () {
     const loginScope = WechatyBro.glue.loginScope
     let roomCount = null
@@ -313,6 +424,11 @@
       roomCount,
       syncCheck  : WechatyBro.vars.syncCheck,
       userName   : getUserName(),
+
+      lastReceived   : WechatyBro.vars.lastReceived,
+      lastSend       : WechatyBro.vars.lastSend,
+      lastSync       : WechatyBro.vars.lastSync,
+      sentWithoutSync : WechatyBro.vars.sentWithoutSync,
     }
   }
 
@@ -488,11 +604,11 @@
 
       chatFactory.appendMessage(m)
       chatFactory.sendMessage(m)
+      return sentResult(m)
     } catch (e) {
       log('sendMedia() exception: ' + e.message)
       return false
     }
-    return true
   }
 
   function forward (baseData, patchData) {
@@ -512,11 +628,11 @@
 
       chatFactory.appendMessage(m)
       chatFactory.sendMessage(m)
+      return sentResult(m)
     } catch (e) {
       log('forward() exception: ' + e.message)
       return false
     }
-    return true
   }
 
   function send (ToUserName, Content) {
@@ -535,11 +651,11 @@
       })
       chatFactory.appendMessage(m)
       chatFactory.sendMessage(m)
+      return sentResult(m)
     } catch (e) {
       log('send() exception: ' + e.message)
       return false
     }
-    return true
   }
 
   function getMessage (id) {
@@ -871,6 +987,13 @@
 
       syncCheck       : null,
       syncCheckHooked : false,
+
+      apiHooked    : false,
+      lastSync     : null,
+      lastSend     : null,
+      lastReceived : null,
+      // first message sent since the last webwxsync answer
+      sentWithoutSync : null,
     },
 
     // funcs

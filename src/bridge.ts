@@ -569,9 +569,10 @@ export class Bridge extends EventEmitter {
     }
 
     try {
+      // true once WeChat accepted the message, else why it was not sent
       const ret = await this.proxyWechaty('send', toUserName, text)
-      if (!ret) {
-        throw new Error('send fail')
+      if (ret !== true) {
+        throw new Error('send failed: ' + (ret || 'page error'))
       }
     } catch (e) {
       log.error('PuppetWeChatBridge', 'send() exception: %s', e.message)
@@ -730,7 +731,7 @@ export class Bridge extends EventEmitter {
     }
   }
 
-  public async sendMedia (mediaData: WebMessageMediaPayload): Promise<boolean> {
+  public async sendMedia (mediaData: WebMessageMediaPayload): Promise<true | string | false> {
     log.verbose('PuppetWeChatBridge', 'sendMedia(mediaData)')
 
     if (!mediaData.ToUserName) {
@@ -747,7 +748,7 @@ export class Bridge extends EventEmitter {
     }
   }
 
-  public async forward (baseData: WebMessageRawPayload, patchData: WebMessageRawPayload): Promise<boolean> {
+  public async forward (baseData: WebMessageRawPayload, patchData: WebMessageRawPayload): Promise<true | string | false> {
     log.verbose('PuppetWeChatBridge', 'forward()')
 
     if (!baseData.ToUserName) {
@@ -1165,6 +1166,21 @@ export interface BrowserHealth {
   roomCount  : null | number,
   syncCheck  : null | { retcode: string, selector: string, time: number },
   userName   : null | string,
+
+  // last answers of webwxsync and the webwxsend* calls (wechaty-bro.js hookApi)
+  lastSync       : null | ApiAnswer,
+  lastSend       : null | ApiAnswer,
+  // last time webwxsync brought a message from someone else
+  lastReceived   : null | number,
+  // when the first message since the last webwxsync answer was sent
+  sentWithoutSync : null | number,
+}
+
+export interface ApiAnswer {
+  api      : string,
+  failures : number,
+  ret      : string,
+  time     : number,
 }
 
 export type Cookie = Protocol.Network.Cookie
