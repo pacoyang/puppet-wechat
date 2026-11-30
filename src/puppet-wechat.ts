@@ -141,6 +141,9 @@ const API_FAILURES_ALERT    = 3
 // logout redirect), so one failed check proves nothing. The application
 // restarts the process on this alert, which can cost the login.
 const PAGE_FAILURES_ALERT   = 3
+// One line an hour in the log with what the page reported, so a problem
+// noticed later can be traced back.
+const HEALTH_LOG_INTERVAL   = 60 * 60 * 1000
 const SAVE_COOKIE_TIMEOUT   = 5 * 1000
 
 export class PuppetWeChat extends Puppet {
@@ -160,6 +163,7 @@ export class PuppetWeChat extends Puppet {
   private healthTimer?       : ReturnType<typeof setInterval>
   private healthAlertTimes   : { [key: string]: number } = {}
   private pageFailures       = 0
+  private healthLogTime      = 0
   private heartbeatListener? : (data: any) => void
   private heartbeatQueue?    : ThrottleQueue
 
@@ -465,10 +469,20 @@ export class PuppetWeChat extends Puppet {
       return
     }
     for (const answer of [page.lastSync, page.lastSend]) {
-      if (answer && LOGGED_OUT_RETCODES.includes(answer.ret)) {
+      if (answer && this.endsSession(answer)) {
         await this.sessionEnded(`${answer.api} Ret ${answer.ret}`)
         return
       }
+    }
+
+    if (Date.now() - this.healthLogTime > HEALTH_LOG_INTERVAL) {
+      this.healthLogTime = Date.now()
+      const ago = (time?: null | number) => time ? `${Math.round((page.now - time) / 1000)}s ago` : 'never'
+      log.info('PuppetWeChat', 'health: synccheck %s %s, webwxsync %s %s, send %s %s, received %s, rooms %s, ticket %s',
+        sync ? sync.retcode : '-', ago(sync && sync.time),
+        page.lastSync ? page.lastSync.ret : '-', ago(page.lastSync && page.lastSync.time),
+        page.lastSend ? page.lastSend.ret : '-', ago(page.lastSend && page.lastSend.time),
+        ago(page.lastReceived), page.roomCount, report.hasDataTicket)
     }
 
     // before the first answer, count from the login this page saw
@@ -553,10 +567,20 @@ export class PuppetWeChat extends Puppet {
    * A failed webwxsync or send answer (wechaty-bro.js hookApi): act at once
    * when it says the session ended, the minute's check handles the rest.
    */
+  /**
+   * webwxsync speaks for the session, so one such Ret from it is enough. A
+   * send is about one message to one conversation: believe it the second
+   * time in a row, rather than log out a working session over one message.
+   */
+  private endsSession (answer: ApiAnswer): boolean {
+    return LOGGED_OUT_RETCODES.includes(answer.ret)
+      && (answer.api === 'webwxsync' || answer.failures >= 2)
+  }
+
   private onApiRet (data: ApiAnswer): void {
     log.warn('PuppetWeChat', 'onApiRet() %s Ret %s (%s in a row)', data.api, data.ret, data.failures)
     this.lastApiFailure = { ...data, time: Date.now() }
-    if (LOGGED_OUT_RETCODES.includes(data.ret)) {
+    if (this.endsSession(data)) {
       this.sessionEnded(`${data.api} Ret ${data.ret}`).catch(e => {
         log.error('PuppetWeChat', 'onApiRet() sessionEnded() rejection: %s', e && e.message)
       })

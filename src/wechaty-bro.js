@@ -252,7 +252,13 @@
   function login (data) {
     log('login(' + data + ')')
     loginState(true)
-    WechatyBro.vars.loginTime = Date.now()
+    // a login in a page that was not reloaded (a QR code scan): what the
+    // session before it left behind must not be read as this one's state
+    WechatyBro.vars.loginTime       = Date.now()
+    WechatyBro.vars.syncCheck       = null
+    WechatyBro.vars.lastSync        = null
+    WechatyBro.vars.lastSend        = null
+    WechatyBro.vars.sentWithoutSync = null
     WechatyBro.emit('login', data)
   }
 
