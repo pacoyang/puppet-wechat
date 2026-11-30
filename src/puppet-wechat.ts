@@ -156,7 +156,6 @@ const HEALTH_LOG_INTERVAL   = 60 * 60 * 1000
 // out and reload to the QR code instead, once such answers have been seen
 // to mean what they say.
 const END_SESSION_ON_RET    = process.env.WECHATY_PUPPET_WECHAT_END_SESSION_ON_RET === '1'
-const SAVE_COOKIE_TIMEOUT   = 5 * 1000
 
 export class PuppetWeChat extends Puppet {
 
@@ -306,18 +305,6 @@ export class PuppetWeChat extends Puppet {
       this.heartbeatQueue.unsubscribe()
       this.heartbeatQueue = undefined
     }
-
-    // keep the session's latest cookies for the next start, without letting
-    // a browser that no longer answers hold up the stop
-    await Promise.race([
-      this.saveCookie(),
-      new Promise((_resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('timeout')), SAVE_COOKIE_TIMEOUT)
-        timer.unref()
-      }),
-    ]).catch(e => {
-      log.warn('PuppetWeChat', 'stop() saveCookie() rejection: %s', e && e.message)
-    })
 
     try {
       await this.bridge.stop()

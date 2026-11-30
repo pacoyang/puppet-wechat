@@ -96,7 +96,7 @@ async function onScan (
     const reason  = [
       'page showed a QR code',
       failure && `last synccheck retcode ${failure.retcode} at ${new Date(failure.time).toISOString()}`,
-      api && `last failed ${api.api} Ret ${api.ret} at ${new Date(api.time).toISOString()}`,
+      api && `last failed ${api.api} answered ${api.ret} at ${new Date(api.time).toISOString()}`,
     ].filter(Boolean).join('; ')
     log.warn('PuppetWeChatEvent', 'onScan() logged out: %s', reason)
     await this.logout(reason)
