@@ -137,6 +137,11 @@ const SEND_SYNC_TIMEOUT     = 10 * 60 * 1000
 // A single failed webwxsync or send is retried by the web app; alert only
 // when they keep failing.
 const API_FAILURES_ALERT    = 3
+// The page can't be asked while it navigates (a reload, the web app's own
+// logout redirect), so one failed check proves nothing. The application
+// restarts the process on this alert, which can cost the login.
+const PAGE_FAILURES_ALERT   = 3
+const SAVE_COOKIE_TIMEOUT   = 5 * 1000
 
 export class PuppetWeChat extends Puppet {
 
@@ -148,11 +153,13 @@ export class PuppetWeChat extends Puppet {
   public scanWatchdog : Watchdog<ScanFoodType>
 
   public lastSyncCheckFailure? : { retcode: string, selector: string, time: number }
+  public lastApiFailure?       : ApiAnswer
 
   private fileId: number
 
   private healthTimer?       : ReturnType<typeof setInterval>
   private healthAlertTimes   : { [key: string]: number } = {}
+  private pageFailures       = 0
   private heartbeatListener? : (data: any) => void
   private heartbeatQueue?    : ThrottleQueue
 
@@ -283,8 +290,15 @@ export class PuppetWeChat extends Puppet {
       this.heartbeatQueue = undefined
     }
 
-    // keep the session's latest cookies for the next start
-    await this.saveCookie().catch(e => {
+    // keep the session's latest cookies for the next start, without letting
+    // a browser that no longer answers hold up the stop
+    await Promise.race([
+      this.saveCookie(),
+      new Promise((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timeout')), SAVE_COOKIE_TIMEOUT)
+        timer.unref()
+      }),
+    ]).catch(e => {
       log.warn('PuppetWeChat', 'stop() saveCookie() rejection: %s', e && e.message)
     })
 
@@ -426,9 +440,17 @@ export class PuppetWeChat extends Puppet {
     const report = await this.healthReport()
 
     if (!report.pageAlive) {
-      this.healthAlert('page', `page gone: ${report.error}`)
+      this.pageFailures++
+      const current = this.bridge.currentPage()
+      const closed  = !current || current.isClosed()
+      log.warn('PuppetWeChat', 'checkHealth() page did not answer (%s in a row, closed: %s): %s',
+        this.pageFailures, closed, report.error)
+      if (closed || this.pageFailures >= PAGE_FAILURES_ALERT) {
+        this.healthAlert('page', `page gone: ${report.error}`)
+      }
       return
     }
+    this.pageFailures = 0
     this.healthClear('page')
 
     const page = report.page
@@ -449,9 +471,13 @@ export class PuppetWeChat extends Puppet {
       }
     }
 
-    if (sync && page.now - sync.time > SYNC_STALL_TIMEOUT) {
-      const minutes = Math.round((page.now - sync.time) / 60000)
-      this.healthAlert('sync', `synccheck stalled: no answer for ${minutes} minutes`)
+    // before the first answer, count from the login this page saw
+    const lastSyncCheck = sync ? sync.time : page.loginTime
+    if (lastSyncCheck && page.now - lastSyncCheck > SYNC_STALL_TIMEOUT) {
+      const minutes = Math.round((page.now - lastSyncCheck) / 60000)
+      this.healthAlert('sync', sync
+        ? `synccheck stalled: no answer for ${minutes} minutes`
+        : `synccheck stalled: none answered in the ${minutes} minutes since login`)
     } else {
       this.healthClear('sync')
     }
@@ -504,15 +530,20 @@ export class PuppetWeChat extends Puppet {
   }
 
   /**
-   * The server ended the session: mark the bot logged out with the reason
-   * and reload, which shows the QR code (the page is logged out anyway).
+   * The server ended the session: mark the bot logged out with the reason.
+   * The web app goes to its login page by itself after a synccheck retcode,
+   * but stays where it is after a failing webwxsync or send: reload then,
+   * which shows the QR code.
    */
-  private async sessionEnded (reason: string): Promise<void> {
+  private async sessionEnded (reason: string, reload = true): Promise<void> {
     if (!this.id) {
       return
     }
     log.warn('PuppetWeChat', 'sessionEnded() the server ended the web session: %s', reason)
     this.logoutLocally(reason)
+    if (!reload) {
+      return
+    }
     await this.bridge.reload().catch(e => {
       log.error('PuppetWeChat', 'sessionEnded() reload rejection: %s', e && e.message)
     })
@@ -524,6 +555,7 @@ export class PuppetWeChat extends Puppet {
    */
   private onApiRet (data: ApiAnswer): void {
     log.warn('PuppetWeChat', 'onApiRet() %s Ret %s (%s in a row)', data.api, data.ret, data.failures)
+    this.lastApiFailure = { ...data, time: Date.now() }
     if (LOGGED_OUT_RETCODES.includes(data.ret)) {
       this.sessionEnded(`${data.api} Ret ${data.ret}`).catch(e => {
         log.error('PuppetWeChat', 'onApiRet() sessionEnded() rejection: %s', e && e.message)
@@ -535,12 +567,11 @@ export class PuppetWeChat extends Puppet {
     log.warn('PuppetWeChat', 'onSyncCheck() retcode %s selector %s', data.retcode, data.selector)
     this.lastSyncCheckFailure = { ...data, time: Date.now() }
     if (LOGGED_OUT_RETCODES.includes(data.retcode)) {
-      // act now rather than at the next minute's check
-      setTimeout(() => {
-        this.checkHealth().catch(e => {
-          log.error('PuppetWeChat', 'onSyncCheck() checkHealth() rejection: %s', e && e.message)
-        })
-      }, 3000)
+      // act now rather than at the next minute's check; the web app is
+      // already on its way to the login page
+      this.sessionEnded(`synccheck retcode ${data.retcode}`, false).catch(e => {
+        log.error('PuppetWeChat', 'onSyncCheck() sessionEnded() rejection: %s', e && e.message)
+      })
     }
   }
 
@@ -823,6 +854,10 @@ export class PuppetWeChat extends Puppet {
   }
 
   public async login (userId: string): Promise<void> {
+    // failures of the session before this one say nothing about a later logout
+    this.lastSyncCheckFailure = undefined
+    this.lastApiFailure       = undefined
+    this.pageFailures         = 0
     return super.login(userId)
   }
 

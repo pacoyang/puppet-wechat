@@ -1161,6 +1161,8 @@ export class Bridge extends EventEmitter {
 
 export interface BrowserHealth {
   loginState : boolean,
+  // when this page saw the login, null before it
+  loginTime  : null | number,
   loginCode  : null | number | string,
   now        : number,
   roomCount  : null | number,

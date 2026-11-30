@@ -252,6 +252,7 @@
   function login (data) {
     log('login(' + data + ')')
     loginState(true)
+    WechatyBro.vars.loginTime = Date.now()
     WechatyBro.emit('login', data)
   }
 
@@ -318,25 +319,33 @@
     if (WechatyBro.vars.apiHooked) {
       return
     }
+    WechatyBro.vars.apiHooked = true
     const open = XMLHttpRequest.prototype.open
-    XMLHttpRequest.prototype.open = function (method, url) {
+    if (open.wechatyBroHooked) {
+      // this script was evaluated twice in one page: the first hook reports
+      // through window.WechatyBro, which is now this copy
+      return
+    }
+    const hooked = function (method, url) {
       const match = API_REGEX.exec(String(url))
       if (match) {
         const xhr = this
+        const started = Date.now()
         xhr.addEventListener('loadend', function () {
           try {
-            onApiAnswer(match[1], xhr)
+            window.WechatyBro.onApiAnswer(match[1], xhr, started)
           } catch (e) {
-            log('onApiAnswer() exception: ' + e)
+            // never let this break the web app's own request handling
           }
         })
       }
       return open.apply(this, arguments)
     }
-    WechatyBro.vars.apiHooked = true
+    hooked.wechatyBroHooked = true
+    XMLHttpRequest.prototype.open = hooked
   }
 
-  function onApiAnswer (api, xhr) {
+  function onApiAnswer (api, xhr, started) {
     let body = null
     let ret
     if (xhr.status !== 200) {
@@ -367,8 +376,12 @@
     }
 
     if (kind === 'send') {
+      // The push this send causes can be fetched before the send's own answer
+      // arrives: a sync answered since the request started already covers it.
+      const sync = vars.lastSync
+      const covered = sync && sync.ret === '0' && sync.time > started
       // keep the first send since the last sync
-      if (!vars.sentWithoutSync) {
+      if (!covered && !vars.sentWithoutSync) {
         vars.sentWithoutSync = Date.now()
       }
       return
@@ -389,7 +402,8 @@
    * message's MMStatus to success or failure. Wait for that, so a message
    * WeChat refused is reported as failed instead of sent.
    */
-  const SEND_CONFIRM_TIMEOUT = 60 * 1000
+  // the web app retries a send 3 times, 15s each, before it marks it failed
+  const SEND_CONFIRM_TIMEOUT = 75 * 1000
 
   function sentResult (m) {
     const confFactory = WechatyBro.glue.confFactory
@@ -419,6 +433,7 @@
     } catch (e) {}
     return {
       loginState : loginState(),
+      loginTime  : WechatyBro.vars.loginTime,
       loginCode  : loginScope ? loginScope.code : null,
       now        : Date.now(),
       roomCount,
@@ -989,6 +1004,7 @@
       syncCheckHooked : false,
 
       apiHooked    : false,
+      loginTime    : null,
       lastSync     : null,
       lastSend     : null,
       lastReceived : null,
@@ -1032,6 +1048,7 @@
     roomTopicList,
 
     health,
+    onApiAnswer,
 
     // for Friend Request
     verifyUserRequest,
