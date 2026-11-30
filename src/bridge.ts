@@ -25,6 +25,8 @@ import {
   Browser,
   ChromeArgOptions,
   Dialog,
+  HTTPRequest,
+  HTTPResponse,
   launch,
   LaunchOptions,
   Page,
@@ -34,6 +36,12 @@ import puppeteerExtra   from 'puppeteer-extra'
 import stealthPlugin    from 'puppeteer-extra-plugin-stealth'
 import { StateSwitch }  from 'state-switch'
 import { parseString }  from 'xml2js'
+
+import {
+  parseSyncCheck,
+  SessionMonitor,
+  watchedCall,
+}                       from './session-monitor'
 
 import {
   MemoryCard,
@@ -78,6 +86,8 @@ export class Bridge extends EventEmitter {
   private browser : undefined | Browser
   private page    : undefined | Page
   private state   : StateSwitch
+
+  public readonly monitor = new SessionMonitor()
 
   constructor (
     public options: BridgeOptions,
@@ -219,6 +229,111 @@ export class Bridge extends EventEmitter {
     }
   }
 
+  /**
+   * Feed the session monitor with the answers of the web app's own
+   * synccheck, webwxsync and send requests, as the browser reports them.
+   * This only listens: the page is not touched, and nothing here may throw
+   * into puppeteer's event handling.
+   */
+  private watchSession (page: Page): void {
+    const started = new WeakMap<HTTPRequest, number>()
+
+    page.on('request', request => {
+      try {
+        if (watchedCall(request.url())) {
+          started.set(request, Date.now())
+        }
+      } catch (e) {
+        log.verbose('PuppetWeChatBridge', 'watchSession() request: %s', e && e.message)
+      }
+    })
+
+    page.on('response', response => {
+      this.onWatchedResponse(response, started).catch(e => {
+        log.verbose('PuppetWeChatBridge', 'watchSession() response: %s', e && e.message)
+      })
+    })
+
+    page.on('requestfailed', request => {
+      try {
+        const call = watchedCall(request.url())
+        // a synccheck that fails is simply asked again; its silence is
+        // what the stall check looks at
+        if (!call || call === 'synccheck') {
+          return
+        }
+        const failure = request.failure()
+        const answer  = this.monitor.onApiAnswer(
+          call,
+          'request failed: ' + ((failure && failure.errorText) || 'unknown'),
+          started.get(request) || Date.now(),
+        )
+        this.emit('apiret', answer)
+      } catch (e) {
+        log.verbose('PuppetWeChatBridge', 'watchSession() requestfailed: %s', e && e.message)
+      }
+    })
+
+    page.on('framenavigated', frame => {
+      try {
+        if (frame === page.mainFrame()) {
+          this.monitor.navigated()
+        }
+      } catch (e) {
+        log.verbose('PuppetWeChatBridge', 'watchSession() framenavigated: %s', e && e.message)
+      }
+    })
+  }
+
+  private async onWatchedResponse (
+    response : HTTPResponse,
+    started  : WeakMap<HTTPRequest, number>,
+  ): Promise<void> {
+    const request = response.request()
+    const call    = watchedCall(request.url())
+    if (!call) {
+      return
+    }
+
+    let body: string
+    try {
+      body = await response.text()
+    } catch (e) {
+      // the page went elsewhere before the body could be read: no information
+      return
+    }
+
+    if (call === 'synccheck') {
+      const parsed = response.status() === 200 && parseSyncCheck(body)
+      if (!parsed) {
+        return
+      }
+      const answer = this.monitor.onSyncCheck(parsed)
+      if (answer.retcode !== '0') {
+        this.emit('synccheck', answer)
+      }
+      return
+    }
+
+    let ret      : string
+    let messages : undefined | any[]
+    if (response.status() !== 200) {
+      ret = 'http ' + response.status()
+    } else {
+      try {
+        const json = JSON.parse(body)
+        ret        = String(json.BaseResponse.Ret)
+        messages   = json.AddMsgList
+      } catch (e) {
+        ret = 'unreadable answer'
+      }
+    }
+    const answer = this.monitor.onApiAnswer(call, ret, started.get(request) || Date.now(), messages)
+    if (ret !== '0') {
+      this.emit('apiret', answer)
+    }
+  }
+
   public async initPage (browser: Browser): Promise<Page> {
     log.verbose('PuppetWeChatBridge', 'initPage()')
 
@@ -234,6 +349,7 @@ export class Bridge extends EventEmitter {
 
     page.on('error',  e => this.emit('error', e))
     page.on('dialog', this.onDialog.bind(this))
+    this.watchSession(page)
 
     const cookieList = (
       await this.options.memory.get(MEMORY_SLOT)
@@ -572,7 +688,7 @@ export class Bridge extends EventEmitter {
       // true once WeChat accepted the message, else why it was not sent
       const ret = await this.proxyWechaty('send', toUserName, text)
       if (ret !== true) {
-        throw new Error('send failed: ' + (ret || 'page error'))
+        throw new Error('send failed: ' + (ret || 'page error') + this.lastSendFailure())
       }
     } catch (e) {
       log.error('PuppetWeChatBridge', 'send() exception: %s', e.message)
@@ -1105,6 +1221,17 @@ export class Bridge extends EventEmitter {
   }
 
   /**
+   * For the error of a send that just failed: what WeChat answered, when a
+   * failed answer came in during the last few seconds.
+   */
+  public lastSendFailure (): string {
+    const last = this.monitor.health().lastSend
+    return last && last.ret !== '0' && Date.now() - last.time < 5000
+      ? ` (${last.api} answered ${last.ret})`
+      : ''
+  }
+
+  /**
    * The page itself, for tools that need to look at it (screenshots,
    * remote control). Undefined before start() and after stop().
    */
@@ -1161,28 +1288,10 @@ export class Bridge extends EventEmitter {
 
 export interface BrowserHealth {
   loginState : boolean,
-  // when this page saw the login, null before it
-  loginTime  : null | number,
   loginCode  : null | number | string,
   now        : number,
   roomCount  : null | number,
-  syncCheck  : null | { retcode: string, selector: string, time: number },
   userName   : null | string,
-
-  // last answers of webwxsync and the webwxsend* calls (wechaty-bro.js hookApi)
-  lastSync       : null | ApiAnswer,
-  lastSend       : null | ApiAnswer,
-  // last time webwxsync brought a message from someone else
-  lastReceived   : null | number,
-  // when the first message since the last webwxsync answer was sent
-  sentWithoutSync : null | number,
-}
-
-export interface ApiAnswer {
-  api      : string,
-  failures : number,
-  ret      : string,
-  time     : number,
 }
 
 export type Cookie = Protocol.Network.Cookie

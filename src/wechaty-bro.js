@@ -63,8 +63,6 @@
     glueToAngular()
     hookEvents()
     hookRecalledMsgProcess()
-    hookSyncCheck()
-    hookApi()
 
     log('init() scanCode: ' + WechatyBro.vars.scanCode)
     setTimeout(() => checkScan(), 1000)
@@ -252,13 +250,6 @@
   function login (data) {
     log('login(' + data + ')')
     loginState(true)
-    // a login in a page that was not reloaded (a QR code scan): what the
-    // session before it left behind must not be read as this one's state
-    WechatyBro.vars.loginTime       = Date.now()
-    WechatyBro.vars.syncCheck       = null
-    WechatyBro.vars.lastSync        = null
-    WechatyBro.vars.lastSend        = null
-    WechatyBro.vars.sentWithoutSync = null
     WechatyBro.emit('login', data)
   }
 
@@ -278,132 +269,6 @@
   }
 
   /**
-   * The web app long-polls `synccheck` with JSONP: each response is a script
-   * that runs `window.synccheck={retcode:"0",selector:"2"}`. A setter on that
-   * global sees every response, so Node can tell when the sync loop stops and
-   * why the server ended the session (retcode 1100/1101/1102 = logged out).
-   */
-  function hookSyncCheck () {
-    if (WechatyBro.vars.syncCheckHooked) {
-      return
-    }
-    let value = window.synccheck
-    try {
-      Object.defineProperty(window, 'synccheck', {
-        configurable: true,
-        get () { return value },
-        set (v) {
-          value = v
-          const retcode  = v && v.retcode !== undefined ? String(v.retcode) : ''
-          const selector = v && v.selector !== undefined ? String(v.selector) : ''
-          WechatyBro.vars.syncCheck = { retcode, selector, time: Date.now() }
-          if (retcode && retcode !== '0') {
-            WechatyBro.emit('synccheck', { retcode, selector })
-          }
-        },
-      })
-      WechatyBro.vars.syncCheckHooked = true
-    } catch (e) {
-      log('hookSyncCheck() failed: ' + e)
-    }
-  }
-
-  /**
-   * webwxsync (new messages) and the webwxsend* calls answer JSON with
-   * BaseResponse.Ret. The web app carries on after a failing sync and only
-   * marks a failed send in its own chat window, so record every answer here
-   * and tell Node when one fails.
-   *
-   * After each message we send, the server's synccheck answers with a
-   * change at once and the app calls webwxsync (measured: within a second).
-   * A message sent with no webwxsync after it means this session no longer
-   * receives anything from the server, even when synccheck keeps answering.
-   */
-  const API_REGEX = /\/(webwxsync|webwxsendmsg|webwxsendappmsg|webwxsendmsgimg|webwxsendvideomsg|webwxsendemoticon)(\?|$)/
-
-  function hookApi () {
-    if (WechatyBro.vars.apiHooked) {
-      return
-    }
-    WechatyBro.vars.apiHooked = true
-    const open = XMLHttpRequest.prototype.open
-    if (open.wechatyBroHooked) {
-      // this script was evaluated twice in one page: the first hook reports
-      // through window.WechatyBro, which is now this copy
-      return
-    }
-    const hooked = function (method, url) {
-      const match = API_REGEX.exec(String(url))
-      if (match) {
-        const xhr = this
-        const started = Date.now()
-        xhr.addEventListener('loadend', function () {
-          try {
-            window.WechatyBro.onApiAnswer(match[1], xhr, started)
-          } catch (e) {
-            // never let this break the web app's own request handling
-          }
-        })
-      }
-      return open.apply(this, arguments)
-    }
-    hooked.wechatyBroHooked = true
-    XMLHttpRequest.prototype.open = hooked
-  }
-
-  function onApiAnswer (api, xhr, started) {
-    let body = null
-    let ret
-    if (xhr.status !== 200) {
-      ret = 'http ' + xhr.status
-    } else {
-      try {
-        body = JSON.parse(xhr.responseText)
-        ret = String(body.BaseResponse.Ret)
-      } catch (e) {
-        ret = 'unreadable answer'
-      }
-    }
-
-    const vars = WechatyBro.vars
-    const kind = api === 'webwxsync' ? 'sync' : 'send'
-    const prev = vars['last' + (kind === 'sync' ? 'Sync' : 'Send')]
-    const failures = ret === '0' ? 0 : ((prev && prev.failures) || 0) + 1
-    const record = { api, failures, ret, time: Date.now() }
-    if (kind === 'sync') {
-      vars.lastSync = record
-    } else {
-      vars.lastSend = record
-    }
-
-    if (ret !== '0') {
-      WechatyBro.emit('apiret', record)
-      return
-    }
-
-    if (kind === 'send') {
-      // The push this send causes can be fetched before the send's own answer
-      // arrives: a sync answered since the request started already covers it.
-      const sync = vars.lastSync
-      const covered = sync && sync.ret === '0' && sync.time > started
-      // keep the first send since the last sync
-      if (!covered && !vars.sentWithoutSync) {
-        vars.sentWithoutSync = Date.now()
-      }
-      return
-    }
-
-    vars.sentWithoutSync = null
-    const accountFactory = WechatyBro.glue.accountFactory
-    const self = accountFactory && accountFactory.getUserName()
-    ;(body.AddMsgList || []).forEach(function (msg) {
-      if (msg.FromUserName !== self) {
-        vars.lastReceived = Date.now()
-      }
-    })
-  }
-
-  /**
    * chatFactory.sendMessage() posts in the background and later sets the
    * message's MMStatus to success or failure. Wait for that, so a message
    * WeChat refused is reported as failed instead of sent.
@@ -420,8 +285,7 @@
           return resolve(true)
         }
         if (m.MMStatus === confFactory.MSG_SEND_STATUS_FAIL) {
-          const last = WechatyBro.vars.lastSend
-          return resolve('WeChat refused the message' + (last && last.ret !== '0' ? ' (' + last.api + ' Ret ' + last.ret + ')' : ''))
+          return resolve('WeChat refused the message')
         }
         if (Date.now() - started > SEND_CONFIRM_TIMEOUT) {
           return resolve('no answer from WeChat in ' + (SEND_CONFIRM_TIMEOUT / 1000) + 's')
@@ -439,17 +303,10 @@
     } catch (e) {}
     return {
       loginState : loginState(),
-      loginTime  : WechatyBro.vars.loginTime,
       loginCode  : loginScope ? loginScope.code : null,
       now        : Date.now(),
       roomCount,
-      syncCheck  : WechatyBro.vars.syncCheck,
       userName   : getUserName(),
-
-      lastReceived   : WechatyBro.vars.lastReceived,
-      lastSend       : WechatyBro.vars.lastSend,
-      lastSync       : WechatyBro.vars.lastSync,
-      sentWithoutSync : WechatyBro.vars.sentWithoutSync,
     }
   }
 
@@ -1006,16 +863,6 @@
       scanCode        : null,
       heartBeatTimmer : null,
 
-      syncCheck       : null,
-      syncCheckHooked : false,
-
-      apiHooked    : false,
-      loginTime    : null,
-      lastSync     : null,
-      lastSend     : null,
-      lastReceived : null,
-      // first message sent since the last webwxsync answer
-      sentWithoutSync : null,
     },
 
     // funcs
@@ -1054,7 +901,6 @@
     roomTopicList,
 
     health,
-    onApiAnswer,
 
     // for Friend Request
     verifyUserRequest,
