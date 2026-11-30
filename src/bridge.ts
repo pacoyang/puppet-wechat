@@ -274,15 +274,9 @@ export class Bridge extends EventEmitter {
       }
     })
 
-    page.on('framenavigated', frame => {
-      try {
-        if (frame === page.mainFrame()) {
-          this.monitor.navigated()
-        }
-      } catch (e) {
-        log.verbose('PuppetWeChatBridge', 'watchSession() framenavigated: %s', e && e.message)
-      }
-    })
+    // a new document only: the web app also changes its URL inside one
+    // document, which leaves its requests alone
+    page.on('domcontentloaded', () => this.monitor.navigated())
   }
 
   private async onWatchedResponse (
