@@ -268,6 +268,57 @@
     setTimeout(() => checkScan(), 1000)
   }
 
+  /**
+   * chatFactory.sendMessage() posts in the background and later sets the
+   * message's MMStatus to success or failure. Wait for that, so a message
+   * WeChat refused is reported as failed instead of sent.
+   */
+  // the web app retries a send 3 times, 15s each, before it marks it failed
+  const SEND_CONFIRM_TIMEOUT = 75 * 1000
+
+  function sentResult (m) {
+    const confFactory = WechatyBro.glue.confFactory
+    const started = Date.now()
+    return new Promise(function (resolve) {
+      (function check () {
+        if (m.MMStatus === confFactory.MSG_SEND_STATUS_SUCC) {
+          return resolve(true)
+        }
+        if (m.MMStatus === confFactory.MSG_SEND_STATUS_FAIL) {
+          return resolve('WeChat refused the message')
+        }
+        if (Date.now() - started > SEND_CONFIRM_TIMEOUT) {
+          return resolve('no answer from WeChat in ' + (SEND_CONFIRM_TIMEOUT / 1000) + 's')
+        }
+        setTimeout(check, 200)
+      })()
+    })
+  }
+
+  function health () {
+    const loginScope = WechatyBro.glue.loginScope
+    let roomCount = null
+    try {
+      roomCount = WechatyBro.glue.contactFactory.getAllChatroomContact().length
+    } catch (e) {}
+    return {
+      loginState : loginState(),
+      loginCode  : loginScope ? loginScope.code : null,
+      now        : Date.now(),
+      roomCount,
+      userName   : getUserName(),
+    }
+  }
+
+  function roomTopicList () {
+    return WechatyBro.glue.contactFactory.getAllChatroomContact()
+      .map(r => ({
+        id          : r.UserName,
+        memberCount : (r.MemberList || []).length,
+        topic       : r.NickName || '',
+      }))
+  }
+
   function ding (data) {
     log('recv ding')
     return data || 'dong'
@@ -431,11 +482,11 @@
 
       chatFactory.appendMessage(m)
       chatFactory.sendMessage(m)
+      return sentResult(m)
     } catch (e) {
       log('sendMedia() exception: ' + e.message)
       return false
     }
-    return true
   }
 
   function forward (baseData, patchData) {
@@ -455,11 +506,11 @@
 
       chatFactory.appendMessage(m)
       chatFactory.sendMessage(m)
+      return sentResult(m)
     } catch (e) {
       log('forward() exception: ' + e.message)
       return false
     }
-    return true
   }
 
   function send (ToUserName, Content) {
@@ -478,11 +529,11 @@
       })
       chatFactory.appendMessage(m)
       chatFactory.sendMessage(m)
+      return sentResult(m)
     } catch (e) {
       log('send() exception: ' + e.message)
       return false
     }
-    return true
   }
 
   function getMessage (id) {
@@ -811,6 +862,7 @@
 
       scanCode        : null,
       heartBeatTimmer : null,
+
     },
 
     // funcs
@@ -846,6 +898,9 @@
     roomList,
     roomDelMember,
     roomModTopic,
+    roomTopicList,
+
+    health,
 
     // for Friend Request
     verifyUserRequest,

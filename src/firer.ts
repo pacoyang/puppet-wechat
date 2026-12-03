@@ -370,9 +370,18 @@ export class Firer {
       timestamp,
     })
 
-    setTimeout(async () => {
-      await this.puppet.roomPayloadDirty(roomId)
-      await this.puppet.roomPayload(roomId)
+    setTimeout(() => {
+      // newer wechaty-puppet releases replaced roomPayloadDirty(id) with
+      // dirtyPayload(type, id); calling the missing one was an unhandled rejection
+      const puppet = this.puppet as any
+      const dirty = typeof puppet.dirtyPayload === 'function'
+        ? puppet.dirtyPayload(3 /* PayloadType.Room */, roomId)
+        : puppet.roomPayloadDirty(roomId)
+      Promise.resolve(dirty)
+        .then(() => this.puppet.roomPayload(roomId))
+        .catch((e: Error) => {
+          log.warn('PuppetWeChatFirer', 'checkRoomLeave() reload room %s rejection: %s', roomId, e && e.message)
+        })
     }, 10 * 1000) // reload the room data, especially for memberList
 
     return true
