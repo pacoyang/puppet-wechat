@@ -1246,9 +1246,11 @@ export class Bridge extends EventEmitter {
       throw new Error('page closed')
     }
     return this.page.evaluate(() => {
+      // eslint-disable-next-line no-undef
       if (typeof WechatyBro === 'undefined' || typeof WechatyBro.health !== 'function') {
         return null
       }
+      // eslint-disable-next-line no-undef
       return WechatyBro.health()
     })
   }
