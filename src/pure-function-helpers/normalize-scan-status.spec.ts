@@ -34,6 +34,7 @@ test('normalizeScanStatus()', async t => {
     [0, ScanStatus.Waiting],
     [200, ScanStatus.Confirmed],
     [201, ScanStatus.Scanned],
+    [400, ScanStatus.Timeout],
     [408, ScanStatus.Timeout],
   ]
 

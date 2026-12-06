@@ -218,7 +218,6 @@ export class Bridge extends EventEmitter {
 
       await this.readyAngular(page)
       await this.inject(page)
-      await this.clickSwitchAccount(page)
 
       this.emit('ready')
 

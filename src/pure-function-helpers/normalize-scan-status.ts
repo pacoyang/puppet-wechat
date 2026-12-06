@@ -13,8 +13,9 @@ export function normalizeScanStatus (
     case 201:
       return ScanStatus.Scanned
 
+    case 400:
     case 408:
-      // No scan after 2 minute ...
+      // 408: no scan yet; 400: QR code expired
       return ScanStatus.Timeout
 
     default:
