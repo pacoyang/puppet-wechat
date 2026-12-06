@@ -91,10 +91,14 @@ import {
   Bridge,
   BrowserHealth,
   Cookie,
+  LoginPageState,
 }                           from './bridge'
 import {
   ApiAnswer,
+  REFUSED_AFTER,
   SessionHealth,
+  isRefusalCandidate,
+  refusedSession,
 }                           from './session-monitor'
 import {
   Event,
@@ -115,16 +119,27 @@ import {
 export type ScanFoodType   = 'scan' | 'login' | 'logout'
 
 export interface PuppetWeChatHealth {
-  logonoff      : boolean,
-  pageAlive     : boolean,
+  logonoff       : boolean,
+  pageAlive      : boolean,
   // what the page itself says (read from it, null while it loads)
-  page          : null | BrowserHealth,
+  page           : null | BrowserHealth,
+  // what the login page is showing while logged out (null when logged in or loading)
+  loginPage      : null | LoginPageState,
   // what the session's own requests say (watched from outside the page)
-  session       : SessionHealth,
-  error?        : string,
-  cookieNames   : string[],
-  hasDataTicket : boolean,
+  session        : SessionHealth,
+  error?         : string,
+  cookieNames    : string[],
+  hasDataTicket  : boolean,
+  // whether wxuin and webwx_auth_ticket are present to request phone confirmation
+  hasPhoneTicket : boolean,
   lastSyncCheckFailure? : { retcode: string, selector: string, time: number },
+}
+
+export interface PhoneConfirmResult {
+  mode              : 'phone' | 'qrcode',
+  canConfirmOnPhone : boolean,
+  waitingForPhone   : boolean,
+  qrcodeUrl         : null | string,
 }
 
 const HEALTH_CHECK_INTERVAL = 60 * 1000
@@ -156,6 +171,13 @@ const HEALTH_LOG_INTERVAL   = 60 * 60 * 1000
 // out and reload to the QR code instead, once such answers have been seen
 // to mean what they say.
 const END_SESSION_ON_RET    = process.env.WECHATY_PUPPET_WECHAT_END_SESSION_ON_RET === '1'
+// A session the server refuses (see refusedSession) is left for a new login
+// unless this is 0: then it is only reported, as before.
+const END_REFUSED_SESSION   = process.env.WECHATY_PUPPET_WECHAT_END_REFUSED_SESSION !== '0'
+// Keep the login page quiet while waiting for a person to trigger login from
+// the console, instead of reloading every 2 minutes in the background. Set to
+// 1 to restore the legacy scan watchdog reload loop.
+const SCAN_WATCHDOG_ENABLED = process.env.WECHATY_PUPPET_WECHAT_SCAN_WATCHDOG === '1'
 
 export class PuppetWeChat extends Puppet {
 
@@ -197,7 +219,11 @@ export class PuppetWeChat extends Puppet {
     const SCAN_TIMEOUT  = 2 * 60 * 1000 // 2 minutes
     this.scanWatchdog   = new Watchdog<ScanFoodType>(SCAN_TIMEOUT, 'Scan')
 
-    this.initWatchdogForScan()
+    if (SCAN_WATCHDOG_ENABLED) {
+      this.initWatchdogForScan()
+    } else {
+      this.scanWatchdog.sleep()
+    }
   }
 
   public async start (): Promise<void> {
@@ -255,7 +281,9 @@ export class PuppetWeChat extends Puppet {
         })
       })
 
-      this.initScanWatchdogReset()
+      if (SCAN_WATCHDOG_ENABLED) {
+        this.initScanWatchdogReset()
+      }
       this.startHealthCheck()
 
       log.verbose('PuppetWeChat', 'start() done')
@@ -410,7 +438,9 @@ export class PuppetWeChat extends Puppet {
     const report: PuppetWeChatHealth = {
       cookieNames          : [],
       hasDataTicket        : false,
+      hasPhoneTicket       : false,
       lastSyncCheckFailure : this.lastSyncCheckFailure,
+      loginPage            : null,
       logonoff             : this.logonoff(),
       page                 : null,
       pageAlive            : false,
@@ -424,11 +454,20 @@ export class PuppetWeChat extends Puppet {
       return report
     }
     try {
-      const cookieList     = await this.bridge.cookies()
-      report.cookieNames   = cookieList.map(c => c.name)
-      report.hasDataTicket = cookieList.some(c => c.name === 'webwx_data_ticket' && !!c.value)
+      const cookieList      = await this.bridge.cookies()
+      report.cookieNames    = cookieList.map(c => c.name)
+      report.hasDataTicket  = cookieList.some(c => c.name === 'webwx_data_ticket' && !!c.value)
+      report.hasPhoneTicket = cookieList.some(c => c.name === 'wxuin' && !!c.value)
+        && cookieList.some(c => c.name === 'webwx_auth_ticket' && !!c.value)
     } catch (e) {
       report.error = (e && e.message) || String(e)
+    }
+    if (!report.logonoff) {
+      try {
+        report.loginPage = await this.bridge.loginPageState()
+      } catch (e) {
+        // page may be navigating
+      }
     }
     return report
   }
@@ -497,6 +536,17 @@ export class PuppetWeChat extends Puppet {
       this.healthClear('session')
     }
 
+    const refused = refusedSession(session)
+    if (refused) {
+      if (END_REFUSED_SESSION) {
+        await this.sessionEnded(`the server refuses the session: ${refused}`)
+        return
+      }
+      this.healthAlert('refused', `the server refuses the session: ${refused}. Messages are neither sent nor received.`)
+    } else {
+      this.healthClear('refused')
+    }
+
     // before the first answer, count from the login
     const lastSyncCheck = sync ? sync.time : session.since
     if (now - lastSyncCheck > SYNC_STALL_TIMEOUT) {
@@ -509,7 +559,20 @@ export class PuppetWeChat extends Puppet {
 
     for (const [kind, answer] of [['webwxsync', session.lastSync], ['send', session.lastSend]] as const) {
       if (answer && answer.failures >= API_FAILURES_ALERT) {
-        this.healthAlert(kind, `${answer.api} keeps failing: ${answer.ret}, ${answer.failures} times in a row`)
+        // When automatic ending of refused sessions is on, stay quiet during
+        // the 3-minute refusal grace window instead of sending a noisy API
+        // alert right before sessionEnded(). If failures stay below the
+        // refusal count past REFUSED_AFTER, alert normally.
+        const inRefusalGrace = END_REFUSED_SESSION
+          && isRefusalCandidate(answer)
+          && answer.failingSince !== null
+          && (now - answer.failingSince) < REFUSED_AFTER
+        if (inRefusalGrace) {
+          log.warn('PuppetWeChat', 'health: %s failing with Ret %s (%s in a row), waiting for refusal threshold',
+            answer.api, answer.ret, answer.failures)
+        } else {
+          this.healthAlert(kind, `${answer.api} keeps failing: ${answer.ret}, ${answer.failures} times in a row`)
+        }
       } else {
         this.healthClear(kind)
       }
@@ -556,8 +619,10 @@ export class PuppetWeChat extends Puppet {
   /**
    * The server ended the session: mark the bot logged out with the reason.
    * The web app goes to its login page by itself after a synccheck retcode.
-   * It stays where it is after a failing webwxsync or send, so with
-   * END_SESSION_ON_RET the page is reloaded then, which shows the QR code.
+   * It stays where it is after a failing webwxsync or send: then the
+   * session's cookies are dropped, which brings the login page (a plain
+   * reload would bring back the same session), where the page waits quietly
+   * until a person triggers login confirmation or a QR code from the console.
    */
   private async sessionEnded (reason: string, reload = true): Promise<void> {
     if (!this.id) {
@@ -568,9 +633,139 @@ export class PuppetWeChat extends Puppet {
     if (!reload) {
       return
     }
-    await this.bridge.reload().catch(e => {
-      log.error('PuppetWeChat', 'sessionEnded() reload rejection: %s', e && e.message)
+    try {
+      await this.bridge.dropSession()
+      await this.saveCookie().catch(e => {
+        log.error('PuppetWeChat', 'sessionEnded() saveCookie() rejection: %s', e && e.message)
+      })
+    } catch (e) {
+      log.error('PuppetWeChat', 'sessionEnded() dropSession() rejection: %s', e && e.message)
+      try {
+        await this.bridge.reload()
+      } catch (e) {
+        log.error('PuppetWeChat', 'sessionEnded() reload rejection: %s', e && e.message)
+      }
+    }
+  }
+
+  private async waitForLoginPage (
+    predicate: (state: LoginPageState) => boolean = () => true,
+    timeoutMs = 8000,
+  ): Promise<null | LoginPageState> {
+    const deadline = Date.now() + timeoutMs
+    let last: null | LoginPageState = null
+    while (Date.now() < deadline) {
+      if (this.logonoff()) {
+        return null
+      }
+      try {
+        last = await this.bridge.loginPageState()
+        if (last && predicate(last)) {
+          return last
+        }
+      } catch (e) {
+        // page may still be navigating
+      }
+      await new Promise(resolve => setTimeout(resolve, 400))
+    }
+    return last
+  }
+
+  /**
+   * Drop the current web session (even if the page still thinks it is logged
+   * in) and land on the login page without automatically nagging the phone.
+   */
+  public async forceRelogin (preferQrcode = false): Promise<null | LoginPageState> {
+    if (this.id) {
+      this.logoutLocally('manual relogin')
+    }
+    await this.bridge.dropSession(preferQrcode)
+    await this.saveCookie().catch(e => {
+      log.error('PuppetWeChat', 'forceRelogin() saveCookie() rejection: %s', e && e.message)
     })
+    return this.waitForLoginPage()
+  }
+
+  /**
+   * Trigger a one-tap phone login confirmation on demand. If the server
+   * refuses or no phone auth ticket is present, falls back to a fresh QR code
+   * and reports which mode is now active on the login page.
+   */
+  public async requestPhoneConfirm (): Promise<PhoneConfirmResult> {
+    if (this.id) {
+      await this.forceRelogin(false)
+    }
+    let state = await this.waitForLoginPage(() => true, 4000)
+    if (!state) {
+      state = await this.forceRelogin(false)
+    }
+    if (!state) {
+      throw new Error('Login page is not ready yet')
+    }
+    if (!state.canConfirmOnPhone) {
+      const offered = await this.bridge.offerConfirmOnPhone()
+      if (!offered) {
+        const qr = await this.requestLoginQrcode()
+        return {
+          canConfirmOnPhone : false,
+          mode              : 'qrcode',
+          qrcodeUrl         : qr.qrcodeUrl,
+          waitingForPhone   : false,
+        }
+      }
+      await this.bridge.reload()
+      state = await this.waitForLoginPage(s => s.canConfirmOnPhone || s.hasQrcode)
+    }
+    if (!state || !state.canConfirmOnPhone) {
+      const qr = await this.requestLoginQrcode()
+      return {
+        canConfirmOnPhone : false,
+        mode              : 'qrcode',
+        qrcodeUrl         : qr.qrcodeUrl,
+        waitingForPhone   : false,
+      }
+    }
+    await this.bridge.pushLoginConfirm()
+    // Give webwxpushloginurl a moment to either start waiting on the phone or
+    // fall back to showing a QR code if the server refused the auth ticket.
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    if (this.logonoff()) {
+      return {
+        canConfirmOnPhone : true,
+        mode              : 'phone',
+        qrcodeUrl         : null,
+        waitingForPhone   : false,
+      }
+    }
+    const after = await this.waitForLoginPage(s => s.waitingForPhone || s.hasQrcode, 4000) || state
+    if (this.logonoff() || after.waitingForPhone) {
+      return {
+        canConfirmOnPhone : true,
+        mode              : 'phone',
+        qrcodeUrl         : null,
+        waitingForPhone   : !this.logonoff(),
+      }
+    }
+    return {
+      canConfirmOnPhone : !!after.canConfirmOnPhone,
+      mode              : 'qrcode',
+      qrcodeUrl         : after.qrcodeUrl,
+      waitingForPhone   : false,
+    }
+  }
+
+  /**
+   * Show a fresh QR code on the login page on demand (dropping the current
+   * session first if still logged in).
+   */
+  public async requestLoginQrcode (): Promise<{ qrcodeUrl: null | string }> {
+    if (this.id) {
+      await this.forceRelogin(true)
+    } else {
+      await this.bridge.showLoginQrcode()
+    }
+    const state = await this.waitForLoginPage(s => s.hasQrcode && !!s.qrcodeUrl)
+    return { qrcodeUrl: state ? state.qrcodeUrl : null }
   }
 
   /**

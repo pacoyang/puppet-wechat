@@ -1215,6 +1215,147 @@ export class Bridge extends EventEmitter {
   }
 
   /**
+   * Leave a session the server refuses for the login page. Reloading alone
+   * brings the refused session back: the server still renders the page as
+   * logged in for as long as its session cookies are there. So those go,
+   * while `webwx_auth_ticket` (valid for years) and `wxuin` stay: with them
+   * the login page can ask the phone to confirm instead of showing a QR code.
+   * When `preferQrcode` is true, `login_frequency` and `last_wxuin` are also
+   * dropped so the page lands directly on a fresh QR code while still keeping
+   * `webwx_auth_ticket` and `wxuin` for later phone confirmations.
+   */
+  public async dropSession (preferQrcode = false): Promise<void> {
+    log.verbose('PuppetWeChatBridge', 'dropSession(preferQrcode=%s)', preferQrcode)
+    if (!this.page) {
+      throw new Error('no page')
+    }
+    const page = this.page
+    const url  = page.url()
+    const list = await page.cookies()
+    const toRemove = preferQrcode
+      ? [...SESSION_COOKIES, 'login_frequency', 'last_wxuin']
+      : SESSION_COOKIES
+    if (!preferQrcode) {
+      await this.offerConfirmOnPhone(list)
+    }
+    const drop = list.filter(c => toRemove.includes(c.name))
+    if (drop.length) {
+      await page.deleteCookie(...drop.map(c => ({ domain: c.domain, name: c.name, path: c.path, url })))
+    }
+    log.info('PuppetWeChatBridge', 'dropSession() removed %s, reloading', drop.map(c => c.name).join(', ') || 'no cookies')
+    await page.reload()
+  }
+
+  /**
+   * Make the login page offer confirming the login on the phone. False when
+   * the cookies needed for it are missing (no `webwx_auth_ticket` or
+   * `wxuin`): then only a QR code can log in.
+   */
+  public async offerConfirmOnPhone (list?: Cookie[]): Promise<boolean> {
+    if (!this.page) {
+      throw new Error('no page')
+    }
+    const page = this.page
+    list = list || await page.cookies()
+    const uin    = list.find(c => c.name === 'wxuin' && !!c.value)
+    const ticket = list.find(c => c.name === 'webwx_auth_ticket' && !!c.value)
+    if (!uin || !ticket) {
+      return false
+    }
+    const host    = new URL(page.url()).hostname
+    // the web app sets these for two days
+    const expires = Math.floor(Date.now() / 1000) + 2 * 24 * 3600
+    await page.setCookie(
+      { domain: host, expires, name: 'login_frequency', path: '/', value: '2' },
+      { domain: host, expires, name: 'last_wxuin', path: '/', value: uin.value },
+    )
+    return true
+  }
+
+  /**
+   * What the web app's login page is doing, or null when it is not showing
+   * (logged in, or still loading).
+   */
+  public async loginPageState (): Promise<null | LoginPageState> {
+    if (!this.page) {
+      throw new Error('no page')
+    }
+    return this.page.evaluate(() => {
+      const w = window as any
+      if (w.MMCgi && w.MMCgi.isLogin) {
+        return null
+      }
+      const scope = w.angular && w.angular.element('[ng-controller="loginController"]').scope()
+      if (!scope) {
+        return null
+      }
+      return {
+        canConfirmOnPhone : !!scope.isAssociationLogin,
+        code              : scope.code === undefined ? null : scope.code,
+        hasQrcode         : !!scope.qrcodeUrl,
+        // scope.qrcodeUrl is the image URL (/qrcode/<uuid>); convert it to the
+        // scannable QR payload (/l/<uuid>), matching Event.onScan.
+        qrcodeUrl         : scope.qrcodeUrl ? String(scope.qrcodeUrl).replace(/\/qrcode\//, '/l/') : null,
+        waitingForPhone   : !!scope.isWaitingAsConfirm,
+      }
+    })
+  }
+
+  /**
+   * Ask the phone to confirm the login, as the login page's "Log in" button
+   * does. The web app then waits for the confirmation and logs in by itself;
+   * when the server refuses to ask the phone, it shows a QR code instead.
+   */
+  public async pushLoginConfirm (): Promise<void> {
+    if (!this.page) {
+      throw new Error('no page')
+    }
+    await this.page.evaluate(() => {
+      const w     = window as any
+      const scope = w.angular && w.angular.element('[ng-controller="loginController"]').scope()
+      if (!scope) {
+        throw new Error('Login page is not loaded yet')
+      }
+      // a confirmation asked before is still being waited for
+      if (w.checkLoginPromise) {
+        w.checkLoginPromise.abort()
+        w.checkLoginPromise = null
+      }
+      scope.$apply(() => scope.associationLogin())
+    })
+  }
+
+  /**
+   * Stop waiting for the phone and show a fresh QR code. If the page is
+   * already on the QR code view (which may have expired), reload straight
+   * into a new QR code instead.
+   */
+  public async showLoginQrcode (): Promise<void> {
+    if (!this.page) {
+      throw new Error('no page')
+    }
+    const switched = await this.page.evaluate(() => {
+      const w     = window as any
+      const scope = w.angular && w.angular.element('[ng-controller="loginController"]').scope()
+      if (!scope) {
+        return false
+      }
+      if (w.checkLoginPromise) {
+        w.checkLoginPromise.abort()
+        w.checkLoginPromise = null
+      }
+      if (scope.isAssociationLogin || scope.isWaitingAsConfirm) {
+        scope.$apply(() => scope.qrcodeLogin())
+        return true
+      }
+      return false
+    })
+    if (!switched) {
+      await this.dropSession(true)
+    }
+  }
+
+  /**
    * For the error of a send that just failed: what WeChat answered, when a
    * failed answer came in during the last few seconds.
    */
@@ -1289,6 +1430,19 @@ export interface BrowserHealth {
   roomCount  : null | number,
   userName   : null | string,
 }
+
+export interface LoginPageState {
+  // the page offers asking the phone to confirm, instead of a QR code
+  canConfirmOnPhone : boolean,
+  // the web app's login code: 0 QR code shown, 201 scanned, 200 logged in, 408 waiting
+  code              : null | number | string,
+  hasQrcode         : boolean,
+  qrcodeUrl         : null | string,
+  waitingForPhone   : boolean,
+}
+
+// what makes the server render the page as logged in
+const SESSION_COOKIES = ['wxsid', 'webwx_data_ticket', 'wxpluginkey']
 
 export type Cookie = Protocol.Network.Cookie
 export default Bridge
