@@ -27,7 +27,6 @@ import nodeUrl from 'url'
 import BufferList from 'bl'
 import md5        from 'md5'
 import mime       from 'mime'
-import request    from 'request'
 import {
   LaunchOptions,
 }                 from 'puppeteer'
@@ -100,6 +99,7 @@ import {
   isRefusalCandidate,
   refusedSession,
 }                           from './session-monitor'
+import { postJson }         from './post-json'
 import {
   Event,
 }                           from './event'
@@ -158,6 +158,10 @@ const SEND_SYNC_TIMEOUT     = 10 * 60 * 1000
 // A single failed webwxsync or send is retried by the web app; alert only
 // when they keep failing.
 const API_FAILURES_ALERT    = 3
+// One request of an upload (a chunk is 512KB), and all of a file's requests:
+// a server that does not answer must not hold up the messages behind a file.
+const UPLOAD_REQUEST_TIMEOUT = 60 * 1000
+const UPLOAD_TIMEOUT         = 5 * 60 * 1000
 // The page can't be asked while it navigates (a reload, the web app's own
 // logout redirect), so one failed check proves nothing. The application
 // restarts the process on this alert, which can cost the login.
@@ -1952,47 +1956,17 @@ export class PuppetWeChat extends Puppet {
     if (size > LARGE_FILE_SIZE) {
       let ret
       try {
-        ret = await new Promise<any>((resolve, reject) => {
-          const r = {
-            headers,
-            json: checkData,
-            url: `https://${hostname}${checkUploadUrl}`,
-          }
-          request.post(r, (err, _ /* res */, body) => {
-            try {
-              if (err) {
-                reject(err)
-              } else {
-                let obj = body
-                if (typeof body !== 'object') {
-                  log.silly('PuppetWeChat', 'updateMedia() typeof body = %s', typeof body)
-                  try {
-                    obj = JSON.parse(body)
-                  } catch (e) {
-                    log.error('PuppetWeChat', 'updateMedia() body = %s', body)
-                    log.error('PuppetWeChat', 'updateMedia() exception: %s', e)
-                    this.emit('error', e)
-                  }
-                }
-                if (typeof obj !== 'object' || obj.BaseResponse.Ret !== 0) {
-                  const errMsg = obj.BaseResponse || 'api return err'
-                  log.silly('PuppetWeChat', 'uploadMedia() checkUpload err:%s \nreq:%s\nret:%s',
-                    JSON.stringify(errMsg), JSON.stringify(r), body)
-                  reject(new Error('chackUpload err:' + JSON.stringify(errMsg)))
-                }
-                resolve({
-                  AESKey    : obj.AESKey,
-                  Signature : obj.Signature,
-                })
-              }
-            } catch (e) {
-              reject(e)
-            }
-          })
-        })
+        ret = await postJson({
+          headers,
+          json : checkData,
+          url  : `https://${hostname}${checkUploadUrl}`,
+        }, UPLOAD_REQUEST_TIMEOUT)
+        if (!ret.BaseResponse || ret.BaseResponse.Ret !== 0) {
+          throw new Error(JSON.stringify(ret.BaseResponse || 'api return err'))
+        }
       } catch (e) {
         log.error('PuppetWeChat', 'uploadMedia() checkUpload exception: %s', e.message)
-        throw e
+        throw new Error('chackUpload err:' + e.message)
       }
       if (!ret.Signature) {
         log.error('PuppetWeChat', 'uploadMedia(): chackUpload failed to get Signature')
@@ -2025,6 +1999,7 @@ export class PuppetWeChat extends Puppet {
       bufferData.push(tempBuffer)
     }
 
+    const deadline = Date.now() + UPLOAD_TIMEOUT
     async function getMediaId (buffer: Buffer, index: number) : Promise <string> {
       const formData = {
         chunk: index,
@@ -2048,27 +2023,16 @@ export class PuppetWeChat extends Puppet {
         webwx_data_ticket: webwxDataTicket,
       }
       try {
-        return await new Promise<string>((resolve, reject) => {
-          try {
-            request.post({
-              formData,
-              headers,
-              url: uploadMediaUrl + '?f=json',
-            }, (err, _, body) => {
-              if (err) {
-                reject(err)
-              } else {
-                let obj = body
-                if (typeof body !== 'object') {
-                  obj = JSON.parse(body)
-                }
-                resolve(obj.MediaId || '')
-              }
-            })
-          } catch (e) {
-            reject(e)
-          }
-        })
+        const left = deadline - Date.now()
+        if (left <= 0) {
+          throw new Error(`not finished within ${UPLOAD_TIMEOUT / 1000}s (chunk ${index + 1} of ${chunks})`)
+        }
+        const obj = await postJson({
+          formData,
+          headers,
+          url: uploadMediaUrl + '?f=json',
+        }, Math.min(left, UPLOAD_REQUEST_TIMEOUT))
+        return obj.MediaId || ''
       } catch (e) {
         log.error('PuppetWeChat', 'uploadMedia() uploadMedia exception: %s', e.message)
         throw new Error('uploadMedia err: ' + e.message)

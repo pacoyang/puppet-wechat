@@ -78,3 +78,25 @@ test('isRefusalCandidate() distinguishes server refusals from rate limiting and 
   t.notOk(isRefusalCandidate(answer('webwxsync', '0', 0, 0)), 'success is not a refusal')
   t.notOk(isRefusalCandidate(null), 'null is not a refusal')
 })
+
+test('refusedSession() measures up to the last refusal: a burst on a quiet night is none', async t => {
+  const now   = Date.now()
+  const burst = { api: 'webwxsendappmsg', failingSince: now - 4 * 3600 * 1000, failures: 8, ret: '-1', time: now - 4 * 3600 * 1000 + 5000 }
+  t.notOk(refusedSession(health(null, burst, now)), 'eight refusals within 5 seconds, hours ago')
+})
+
+test('a send refused because of its chat is no failure of the session', async t => {
+  const monitor = new SessionMonitor()
+  for (let i = 0; i < 10; i++) {
+    const refused = monitor.onApiAnswer('webwxsendmsg', '1201', Date.now())
+    t.equal(refused.failures, 0, 'not counted')
+    t.equal(refused.ret, '1201', 'still told to the sender')
+  }
+  t.notOk(refusedSession(monitor.health()), 'session not refused')
+
+  monitor.onApiAnswer('webwxsendmsg', '3', Date.now())
+  monitor.onApiAnswer('webwxsendmsg', '1201', Date.now())
+  t.equal(monitor.onApiAnswer('webwxsendmsg', '3', Date.now()).failures, 1, 'it ends a streak')
+  t.equal(monitor.onApiAnswer('webwxsync', '1201', Date.now()).failures, 1, 'webwxsync is about no chat')
+  t.equal(monitor.health().sentWithoutSync, null, 'and no sync is waited for')
+})

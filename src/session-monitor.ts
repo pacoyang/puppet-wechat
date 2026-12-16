@@ -78,6 +78,9 @@ export const REFUSED_SEND_FAILURES = 5
 // 1205 is the server asking us to send less; the web app logs out on it by
 // itself.
 const NOT_REFUSAL = ['1205']
+// The server's answer about the one chat a message was sent to, such as a
+// group the bot was removed from (2026-12-16, 1201). The session is served.
+const ABOUT_THE_CHAT = ['1201']
 
 /**
  * Whether an API failure looks like the server refusing the session (numeric
@@ -106,8 +109,11 @@ export function refusedSession (health: SessionHealth): undefined | string {
       continue
     }
     const failingSince = answer.failingSince as number
-    const minutes = (health.now - failingSince) / 60000
-    if (health.now - failingSince >= REFUSED_AFTER) {
+    // up to the last refusal, not up to now: a few failed sends on a quiet
+    // night are followed by no success for hours, and prove nothing
+    const refusedFor = answer.time - failingSince
+    const minutes    = refusedFor / 60000
+    if (refusedFor >= REFUSED_AFTER) {
       return `${answer.api} answered Ret ${answer.ret} ${answer.failures} times in a row for ${Math.round(minutes)} minutes`
     }
   }
@@ -164,8 +170,11 @@ export class SessionMonitor {
     const isSync   = api === 'webwxsync'
     const previous = isSync ? this.lastSync : this.lastSend
     const now      = Date.now()
-    const failures = ret === '0' ? 0 : ((previous && previous.failures) || 0) + 1
-    const failingSince = ret === '0'
+    // a refusal that is about the chat shows a session that is served, so it
+    // ends a streak of failures as a success does
+    const served   = ret === '0' || (!isSync && ABOUT_THE_CHAT.includes(ret))
+    const failures = served ? 0 : ((previous && previous.failures) || 0) + 1
+    const failingSince = served
       ? null
       : (previous && previous.failures && previous.failingSince) || now
     const answer   = { api, failingSince, failures, ret, time: now }
