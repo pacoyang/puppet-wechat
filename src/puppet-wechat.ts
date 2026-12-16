@@ -158,10 +158,12 @@ const SEND_SYNC_TIMEOUT     = 10 * 60 * 1000
 // A single failed webwxsync or send is retried by the web app; alert only
 // when they keep failing.
 const API_FAILURES_ALERT    = 3
-// One request of an upload (a chunk is 512KB), and all of a file's requests:
-// a server that does not answer must not hold up the messages behind a file.
-const UPLOAD_REQUEST_TIMEOUT = 60 * 1000
-const UPLOAD_TIMEOUT         = 5 * 60 * 1000
+// For an upload that hangs, not for one that is slow. A chunk of 512KB takes
+// about two seconds (2026-12-16: 66MB, over four minutes), so one request
+// gets 3 minutes, and a file 10 minutes and 5 seconds more for each chunk.
+const UPLOAD_REQUEST_TIMEOUT = 3 * 60 * 1000
+const UPLOAD_BASE_TIMEOUT    = 10 * 60 * 1000
+const UPLOAD_CHUNK_TIMEOUT   = 5 * 1000
 // The page can't be asked while it navigates (a reload, the web app's own
 // logout redirect), so one failed check proves nothing. The application
 // restarts the process on this alert, which can cost the login.
@@ -1999,7 +2001,8 @@ export class PuppetWeChat extends Puppet {
       bufferData.push(tempBuffer)
     }
 
-    const deadline = Date.now() + UPLOAD_TIMEOUT
+    const uploadTimeout = UPLOAD_BASE_TIMEOUT + chunks * UPLOAD_CHUNK_TIMEOUT
+    const deadline      = Date.now() + uploadTimeout
     async function getMediaId (buffer: Buffer, index: number) : Promise <string> {
       const formData = {
         chunk: index,
@@ -2025,7 +2028,7 @@ export class PuppetWeChat extends Puppet {
       try {
         const left = deadline - Date.now()
         if (left <= 0) {
-          throw new Error(`not finished within ${UPLOAD_TIMEOUT / 1000}s (chunk ${index + 1} of ${chunks})`)
+          throw new Error(`not finished within ${uploadTimeout / 1000}s (chunk ${index + 1} of ${chunks})`)
         }
         const obj = await postJson({
           formData,
